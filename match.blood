@@ -1,0 +1,108 @@
+// Bitap fuzzy matching.
+namespace dmp
+
+pub struct PatternTooLong {
+    pub len: u64
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+fn score(o: Options, m: u64, at: u64, errors: u64, x: u64) -> f64 {
+    let accuracy = errors.to_f64() / m.to_f64()
+    let proximity = distance(at, x)
+    if o.match_distance == 0 {
+        if proximity != 0 { 1.0 } else { accuracy }
+    } else {
+        accuracy + proximity.to_f64() / o.match_distance.to_f64()
+    }
+}
+
+/// Best position of `pattern` in `text` near `at`, or None.
+pub fn match_main(o: Options, text: [u32], pattern: [u32], at: u64) -> Option<u64> fails { PatternTooLong } {
+    let loc = std.num.min(at, text.len())
+    if text.eq(pattern) {
+        .Some(0)
+    } else if text.len() == 0 {
+        .None
+    } else if loc + pattern.len() <= text.len() && text[loc..loc + pattern.len()].eq(pattern) {
+        .Some(loc)
+    } else {
+        bitap(o, text, pattern, loc)?
+    }
+}
+
+fn bitap(o: Options, text: [u32], pattern: [u32], loc: u64) -> Option<u64> fails { PatternTooLong } {
+    let m = pattern.len()
+    if m > 64 {
+        fail PatternTooLong { len: m }
+    }
+    if m == 0 {
+        return .None
+    }
+    let alphabet: Map<u32, u64> = Map.new()
+    for i in 0..m {
+        let c = pattern[i]
+        let mask = alphabet.lookup(c) ?? 0
+        alphabet.insert(c, mask | (1 << (m - i - 1)))
+    }
+    let threshold = o.match_threshold
+    if index_of(text, pattern, loc) is .Some(f) {
+        threshold = std.num.min(score(o, m, loc, 0, f), threshold)
+        if last_index_of(text, pattern, loc + m) is .Some(r) {
+            threshold = std.num.min(score(o, m, loc, 0, r), threshold)
+        }
+    }
+    let matchmask: u64 = 1 << (m - 1)
+    let best: Option<u64> = .None
+    let bin_max = m + text.len()
+    let last: Vec<u64> = []
+    for d in 0..m {
+        let lo: u64 = 0
+        let mid = bin_max
+        while lo < mid {
+            if score(o, m, loc, d, loc + mid) <= threshold {
+                lo = mid
+            } else {
+                bin_max = mid
+            }
+            mid = (bin_max - lo) / 2 + lo
+        }
+        bin_max = mid
+        let start: u64 = if loc + 1 > mid { std.num.max(1, loc + 1 - mid) } else { 1 }
+        let finish = std.num.min(loc + mid, text.len()) + m
+        let rd: Vec<u64> = Vec.filled(finish + 2, 0)
+        rd[finish + 1] = (1 << d) - 1
+        let j = finish
+        while j >= start {
+            let cm: u64 = 0
+            if j <= text.len() {
+                cm = alphabet.lookup(text[j - 1]) ?? 0
+            }
+            rd[j] = if d == 0 {
+                ((rd[j + 1] << 1) | 1) & cm
+            } else {
+                (((rd[j + 1] << 1) | 1) & cm) | (((last[j + 1] | last[j]) << 1) | 1) | last[j + 1]
+            }
+            if (rd[j] & matchmask) != 0 {
+                let s = score(o, m, loc, d, j - 1)
+                if s <= threshold {
+                    threshold = s
+                    best = .Some(j - 1)
+                    if j - 1 > loc {
+                        start = if 2 * loc + 1 > j { std.num.max(1, 2 * loc - (j - 1)) } else { 1 }
+                    } else {
+                        break
+                    }
+                }
+            }
+            j -= 1
+        }
+        if score(o, m, loc, d + 1, loc) > threshold {
+            break
+        }
+        last = move rd
+    }
+    best
+}

@@ -1,0 +1,10 @@
+bench/data/
+bench/out/
+bench/drv_cpp
+bench/drv_blood
+bench/fz_blood
+bench/cpp/
+bench/cs/bin/
+bench/cs/obj/
+bench/java/cls/
+.blood/

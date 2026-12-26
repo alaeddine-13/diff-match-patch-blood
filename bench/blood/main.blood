@@ -1,0 +1,140 @@
+namespace dmpbench
+
+struct Data {
+    o: dmp.Options
+    s1: Vec<u32>
+    s2: Vec<u32>
+    l1: Vec<u32>
+    l2: Vec<u32>
+    pert: Vec<u32>
+    locs: Vec<u64>
+    pats: Vec<Vec<u32>>
+    patches: Vec<dmp.Patch>
+    ld: Vec<dmp.Diff>
+    lp: Vec<dmp.Patch>
+}
+
+fn read(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$dir/$name")?
+}
+
+fn chars_of(dir: str, name: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t = read(dir, name)?
+    dmp.chars(t)
+}
+
+fn apply(d: Data, text: [u32]) -> str fails { dmp.PatternTooLong } {
+    let r = dmp.patch_apply(d.o, d.patches, text)?
+    let s = dmp.text_of(r.text.view_of())
+    s.push("\n")
+    for ok in r.results {
+        s.push(if ok { "T" } else { "F" })
+    }
+    s
+}
+
+/// Runs one workload; `render` also produces the canonical output text.
+fn run(d: Data, wl: str, render: bool) -> str fails { dmp.PatternTooLong, dmp.Invalid } {
+    if wl.starts_with("diff") {
+        let ds = if wl.eq("diff_lines_s") {
+            dmp.diff_main(d.o, d.s1.view_of(), d.s2.view_of(), true)
+        } else if wl.eq("diff_chars_s") {
+            dmp.diff_main(d.o, d.s1.view_of(), d.s2.view_of(), false)
+        } else {
+            dmp.diff_main(d.o, d.l1.view_of(), d.l2.view_of(), true)
+        }
+        let _ = ds.len().black_box()
+        if render { dmp.to_delta(ds) } else { "" }
+    } else if wl.eq("patch_make") {
+        let ps = dmp.patch_make(d.o, d.s1.view_of(), d.s2.view_of())
+        let _ = ps.len().black_box()
+        if render { dmp.patch_to_text(ps) } else { "" }
+    } else if wl.eq("apply_exact") {
+        apply(d, d.s1.view_of())?
+    } else if wl.eq("apply_fuzzy") {
+        apply(d, d.pert.view_of())?
+    } else if wl.eq("match") {
+        let out: str = ""
+        for i in 0..d.pats.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            let at = dmp.match_main(d.o, d.s1.view_of(), d.pats[i].view_of(), d.locs[i])?
+            if at is .Some(p) {
+                out.push("$p")
+            } else {
+                out.push("-1")
+            }
+        }
+        out
+    } else {
+        let x = dmp.to_delta(d.ld)
+        let y = dmp.from_delta(d.l1.view_of(), x)?
+        let t = dmp.patch_to_text(d.lp)
+        let u = dmp.patch_from_text(t)?
+        let again = dmp.to_delta(y)
+        "$again\n${dmp.patch_to_text(u)}"
+    }
+}
+
+fn timed(d: Data, wl: str, k: u64) -> u64 fails { dmp.PatternTooLong, dmp.Invalid } {
+    let t = std.perf.now_ns()
+    for _ in 0..k {
+        let r = run(d, wl, false)?
+        let _ = r.len().black_box()
+    }
+    std.perf.now_ns() - t
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, dmp.PatternTooLong, dmp.Invalid } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let wl = a[0].clone()
+        let dir = a[1].clone()
+        let warm = std.num.parse_u64(a[2])?
+        let samples = std.num.parse_u64(a[3])?
+        let min_ns = std.num.parse_u64(a[4])? * 1000000
+        let o = dmp.Options { diff_timeout: 0.0 }
+        let s1 = chars_of(dir, "s1")?
+        let s2 = chars_of(dir, "s2")?
+        let l1 = chars_of(dir, "l1")?
+        let l2 = chars_of(dir, "l2")?
+        let pert = chars_of(dir, "pert")?
+        let locs: Vec<u64> = []
+        let pats: Vec<Vec<u32>> = []
+        let q = read(dir, "queries")?
+        for rec in q.split("\u{1e}") {
+            let f = rec.split("\u{1f}")
+            locs.push(std.num.parse_u64(f[0])?)
+            pats.push(dmp.chars(f[1]))
+        }
+        let patches = dmp.patch_make(o, s1.view_of(), s2.view_of())
+        let ld = dmp.diff_main(o, l1.view_of(), l2.view_of(), true)
+        let lp = dmp.patch_make_with(o, l1.view_of(), ld)
+        let d = Data { o, s1, s2, l1, l2, pert, locs, pats, patches, ld, lp }
+
+        let end = std.perf.now_ns() + warm * 1000000
+        let k: u64 = 1
+        loop (go: bool = true) {
+            if !go {
+                break
+            }
+            let dt = timed(d, wl, k)?
+            if dt < min_ns {
+                k *= 2
+            }
+            continue(!(std.perf.now_ns() > end && dt >= min_ns))
+        }
+        let res: str = ""
+        for s in 0..samples {
+            let per = timed(d, wl, k)? / k
+            if s > 0 {
+                res.push(",")
+            }
+            res.push("$per")
+        }
+        let text = run(d, wl, true)?
+        std.sys.write_text(a[5], text)?
+        std.sys.Stdio.write_out(std.bytes.of_str("$res\n").view_of())?
+    }
+}

@@ -1,0 +1,363 @@
+// Patch construction and application.
+namespace dmp
+
+pub struct Patch {
+    pub diffs: Vec<Diff>
+    pub start1: i64 = 0
+    pub start2: i64 = 0
+    pub length1: u64 = 0
+    pub length2: u64 = 0
+}
+
+pub struct Applied {
+    pub text: Vec<u32>
+    pub results: Vec<bool>
+}
+
+fn clamp_at(s: [u32], i: u64) -> u64 {
+    std.num.min(i, s.len())
+}
+
+/// `v[..at] + ins + v[at + removed..]`, clamped like Python slicing.
+fn replaced(v: [u32], at: u64, removed_end: u64, ins: [u32]) -> Vec<u32> {
+    let head = clamp_at(v, at)
+    let tail = clamp_at(v, removed_end)
+    let out: Vec<u32> = Vec.with_capacity(head + ins.len() + v.len() - tail)
+    append(mut out, v[0..head])
+    append(mut out, ins)
+    append(mut out, v[tail..])
+    out
+}
+
+fn add_context(o: Options, mut p: Patch, text: [u32]) {
+    if text.len() == 0 {
+        return
+    }
+    let s2 = p.start2.to_u64()
+    let lo = clamp_at(text, s2)
+    let hi = clamp_at(text, s2 + p.length1)
+    let pattern = text[lo..hi]
+    let padding: u64 = 0
+    while index_of(text, pattern, 0).unwrap_or(0) != last_index_of(text, pattern, text.len()).unwrap_or(0) && (o.match_max_bits == 0 || pattern.len() < o.match_max_bits - o.patch_margin - o.patch_margin) {
+        padding += o.patch_margin
+        let from: u64 = if s2 > padding { s2 - padding } else { 0 }
+        pattern = text[from..clamp_at(text, s2 + p.length1 + padding)]
+    }
+    padding += o.patch_margin
+
+    let from: u64 = if s2 > padding { s2 - padding } else { 0 }
+    let prefix = text[clamp_at(text, from)..lo]
+    if prefix.len() > 0 {
+        insert_at(mut p.diffs, 0, mk(.Equal, prefix))
+    }
+    let end = clamp_at(text, s2 + p.length1)
+    let suffix = text[end..clamp_at(text, s2 + p.length1 + padding)]
+    if suffix.len() > 0 {
+        p.diffs.push(mk(.Equal, suffix))
+    }
+    p.start1 -= prefix.len().to_i64()
+    p.start2 -= prefix.len().to_i64()
+    p.length1 += prefix.len() + suffix.len()
+    p.length2 += prefix.len() + suffix.len()
+}
+
+fn empty_patch() -> Patch {
+    Patch { diffs: [] }
+}
+
+pub fn patch_make(o: Options, a: [u32], b: [u32]) -> Vec<Patch> {
+    let ds = diff_main(o, a, b, true)
+    if ds.len() > 2 {
+        cleanup_semantic(mut ds)
+        cleanup_efficiency(o, mut ds)
+    }
+    patch_make_with(o, a, ds)
+}
+
+pub fn patch_make_from_diffs(o: Options, ds: Vec<Diff>) -> Vec<Patch> {
+    let a = text1(ds)
+    patch_make_with(o, a.view_of(), ds)
+}
+
+pub fn patch_make_with(o: Options, a: [u32], ds: Vec<Diff>) -> Vec<Patch> {
+    let patches: Vec<Patch> = []
+    if ds.len() == 0 {
+        return patches
+    }
+    let p = empty_patch()
+    let c1: u64 = 0
+    let c2: u64 = 0
+    let pre = own(a)
+    let post = own(a)
+    for x in 0..ds.len() {
+        let op = ds[x].op
+        let n = ds[x].text.len()
+        if p.diffs.len() == 0 && op != .Equal {
+            p.start1 = c1.to_i64()
+            p.start2 = c2.to_i64()
+        }
+        match op {
+            .Insert => {
+                p.diffs.push(mk(op, ds[x].text.view_of()))
+                p.length2 += n
+                post = replaced(post.view_of(), c2, c2, ds[x].text.view_of())
+            }
+            .Delete => {
+                p.length1 += n
+                p.diffs.push(mk(op, ds[x].text.view_of()))
+                post = replaced(post.view_of(), c2, c2 + n, [])
+            }
+            .Equal => {
+                if n <= 2 * o.patch_margin && p.diffs.len() != 0 && ds.len() != x + 1 {
+                    p.diffs.push(mk(op, ds[x].text.view_of()))
+                    p.length1 += n
+                    p.length2 += n
+                }
+            }
+        }
+        if op == .Equal && n >= 2 * o.patch_margin && p.diffs.len() != 0 {
+            add_context(o, mut p, pre.view_of())
+            patches.push(std.mem.replace(mut p, empty_patch()))
+            pre = own(post.view_of())
+            c1 = c2
+        }
+        if op != .Insert {
+            c1 += n
+        }
+        if op != .Delete {
+            c2 += n
+        }
+    }
+    if p.diffs.len() != 0 {
+        add_context(o, mut p, pre.view_of())
+        patches.push(move p)
+    }
+    patches
+}
+
+fn copy_diffs(ds: Vec<Diff>) -> Vec<Diff> {
+    let out: Vec<Diff> = Vec.with_capacity(ds.len())
+    for d in ds {
+        out.push(mk(d.op, d.text.view_of()))
+    }
+    out
+}
+
+fn deep_copy(patches: Vec<Patch>) -> Vec<Patch> {
+    let out: Vec<Patch> = Vec.with_capacity(patches.len())
+    for p in patches {
+        out.push(Patch { diffs: copy_diffs(p.diffs), start1: p.start1, start2: p.start2, length1: p.length1, length2: p.length2 })
+    }
+    out
+}
+
+/// Pads the first and last patch so edges can match; returns the padding.
+fn add_padding(o: Options, mut patches: Vec<Patch>) -> Vec<u32> {
+    let pad = o.patch_margin
+    let nul: Vec<u32> = []
+    for x in 1..=pad {
+        nul.push(x.to_u32())
+    }
+    for p in mut patches {
+        p.start1 += pad.to_i64()
+        p.start2 += pad.to_i64()
+    }
+    let first = std.mem.replace(mut patches[0], empty_patch())
+    if first.diffs.len() == 0 || first.diffs[0].op != .Equal {
+        insert_at(mut first.diffs, 0, mk(.Equal, nul.view_of()))
+        first.start1 -= pad.to_i64()
+        first.start2 -= pad.to_i64()
+        first.length1 += pad
+        first.length2 += pad
+    } else if pad > first.diffs[0].text.len() {
+        let have = first.diffs[0].text.len()
+        let extra = pad - have
+        first.diffs[0].text = cat(nul.view_of()[have..], first.diffs[0].text.view_of())
+        first.start1 -= extra.to_i64()
+        first.start2 -= extra.to_i64()
+        first.length1 += extra
+        first.length2 += extra
+    }
+    patches[0] = move first
+
+    let at = patches.len() - 1
+    let tail = std.mem.replace(mut patches[at], empty_patch())
+    let n = tail.diffs.len()
+    if n == 0 || tail.diffs[n - 1].op != .Equal {
+        tail.diffs.push(mk(.Equal, nul.view_of()))
+        tail.length1 += pad
+        tail.length2 += pad
+    } else if pad > tail.diffs[n - 1].text.len() {
+        let extra = pad - tail.diffs[n - 1].text.len()
+        append(mut tail.diffs[n - 1].text, nul.view_of()[0..extra])
+        tail.length1 += extra
+        tail.length2 += extra
+    }
+    patches[at] = move tail
+    nul
+}
+
+/// Break up patches longer than the match algorithm allows.
+fn split_max(o: Options, move patches: Vec<Patch>) -> Vec<Patch> {
+    let size = o.match_max_bits
+    if size == 0 {
+        return patches
+    }
+    let out: Vec<Patch> = []
+    for item in move patches {
+        let big = item
+        if big.length1 <= size {
+            out.push(move big)
+            continue
+        }
+        let start1 = big.start1
+        let start2 = big.start2
+        let pre: Vec<u32> = []
+        // `head` is the first unconsumed diff of `big`.
+        let head: u64 = 0
+        while head < big.diffs.len() {
+            let p = empty_patch()
+            let empty = true
+            p.start1 = start1 - pre.len().to_i64()
+            p.start2 = start2 - pre.len().to_i64()
+            if pre.len() > 0 {
+                p.length1 = pre.len()
+                p.length2 = pre.len()
+                p.diffs.push(mk(.Equal, pre.view_of()))
+            }
+            while head < big.diffs.len() && p.length1 < size - o.patch_margin {
+                let op = big.diffs[head].op
+                let n = big.diffs[head].text.len()
+                if op == .Insert {
+                    p.length2 += n
+                    start2 += n.to_i64()
+                    p.diffs.push(mk(op, big.diffs[head].text.view_of()))
+                    head += 1
+                    empty = false
+                } else if op == .Delete && p.diffs.len() == 1 && p.diffs[0].op == .Equal && n > 2 * size {
+                    p.length1 += n
+                    start1 += n.to_i64()
+                    empty = false
+                    p.diffs.push(mk(op, big.diffs[head].text.view_of()))
+                    head += 1
+                } else {
+                    let take = std.num.min(n, size - p.length1 - o.patch_margin)
+                    p.length1 += take
+                    start1 += take.to_i64()
+                    if op == .Equal {
+                        p.length2 += take
+                        start2 += take.to_i64()
+                    } else {
+                        empty = false
+                    }
+                    p.diffs.push(mk(op, big.diffs[head].text.view_of()[0..take]))
+                    if take == n {
+                        head += 1
+                    } else {
+                        big.diffs[head].text.drop_front(take)
+                    }
+                }
+            }
+            let made = text2(p.diffs)
+            let keep = std.num.min(made.len(), o.patch_margin)
+            pre = own(made.view_of()[made.len() - keep..])
+            let post: Vec<u32> = []
+            let k = head
+            while k < big.diffs.len() && post.len() < o.patch_margin {
+                if big.diffs[k].op != .Insert {
+                    let t = big.diffs[k].text.view_of()
+                    append(mut post, t[0..std.num.min(t.len(), o.patch_margin - post.len())])
+                }
+                k += 1
+            }
+            if post.len() > 0 {
+                p.length1 += post.len()
+                p.length2 += post.len()
+                let n = p.diffs.len()
+                if n != 0 && p.diffs[n - 1].op == .Equal {
+                    append(mut p.diffs[n - 1].text, post.view_of())
+                } else {
+                    p.diffs.push(mk(.Equal, post.view_of()))
+                }
+            }
+            if !empty {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn patch_apply(o: Options, patches: Vec<Patch>, source: [u32]) -> Applied fails { PatternTooLong } {
+    let results: Vec<bool> = []
+    if patches.len() == 0 {
+        return Applied { text: own(source), results }
+    }
+    let work = deep_copy(patches)
+    let nul = add_padding(o, mut work)
+    let text = cat(nul.view_of(), source)
+    append(mut text, nul.view_of())
+    work = split_max(o, move work)
+
+    let delta: i64 = 0
+    let bits = o.match_max_bits
+    for p in work {
+        let expected = p.start2 + delta
+        let want: u64 = if expected < 0 { 0 } else { expected.to_u64() }
+        let t1 = text1(p.diffs)
+        let big = t1.len() > bits
+        let start: Option<u64> = .None
+        let end: Option<u64> = .None
+        if big {
+            // Only a monster delete gets here.
+            start = match_main(o, text.view_of(), t1.view_of()[0..bits], want)?
+            if start is .Some(s) {
+                let tail_at = expected + t1.len().to_i64() - bits.to_i64()
+                end = match_main(o, text.view_of(), t1.view_of()[t1.len() - bits..], if tail_at < 0 { 0 } else { tail_at.to_u64() })?
+                let ok = if end is .Some(e) { s < e } else { false }
+                if !ok {
+                    start = .None
+                }
+            }
+        } else {
+            start = match_main(o, text.view_of(), t1.view_of(), want)?
+        }
+        let .Some(s) = start else {
+            results.push(false)
+            delta -= p.length2.to_i64() - p.length1.to_i64()
+            continue
+        }
+        results.push(true)
+        delta = s.to_i64() - expected
+        let stop: u64 = if end is .Some(e) { e + bits } else { s + t1.len() }
+        let t2 = own(text.view_of()[s..clamp_at(text.view_of(), stop)])
+        if t1.view_of().eq(t2.view_of()) {
+            let new = text2(p.diffs)
+            text = replaced(text.view_of(), s, s + t1.len(), new.view_of())
+        } else {
+            let ds = diff_main(o, t1.view_of(), t2.view_of(), false)
+            if big && levenshtein(ds).to_f64() / t1.len().to_f64() > o.patch_delete_threshold {
+                results[results.len() - 1] = false
+            } else {
+                cleanup_semantic_lossless(mut ds)
+                let i1: u64 = 0
+                for d in p.diffs {
+                    if d.op != .Equal {
+                        let i2 = x_index(ds, i1)
+                        if d.op == .Insert {
+                            text = replaced(text.view_of(), s + i2, s + i2, d.text.view_of())
+                        } else {
+                            text = replaced(text.view_of(), s + i2, s + x_index(ds, i1 + d.text.len()), [])
+                        }
+                    }
+                    if d.op != .Delete {
+                        i1 += d.text.len()
+                    }
+                }
+            }
+        }
+    }
+    let n = nul.len()
+    let out: Vec<u32> = if text.len() >= 2 * n { own(text.view_of()[n..text.len() - n]) } else { [] }
+    Applied { text: move out, results }
+}

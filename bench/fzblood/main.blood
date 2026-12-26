@@ -1,0 +1,56 @@
+namespace dmpfuzz
+
+fn one(rec: str) -> str fails { std.Malformed, std.Overflow, dmp.PatternTooLong } {
+    let q = rec.split("\u{1f}")
+    let a = dmp.chars(q[0])
+    let b = dmp.chars(q[1])
+    let c = dmp.chars(q[2])
+    let p = dmp.chars(q[3])
+    let loc = std.num.parse_u64(q[4])?
+    let o = dmp.Options { diff_timeout: if q[5].eq("0") { 0.0 } else { 1.0 } }
+    let x = dmp.diff_main(o, a.view_of(), b.view_of(), false)
+    let f: str = dmp.to_delta(x)
+    f.push("\u{1f}")
+    f.push(dmp.to_delta(dmp.diff_main(o, a.view_of(), b.view_of(), true)))
+    f.push("\u{1f}")
+    let y = dmp.diff_main(o, a.view_of(), b.view_of(), false)
+    dmp.cleanup_semantic(mut y)
+    f.push(dmp.to_delta(y))
+    f.push("\u{1f}")
+    let z = dmp.diff_main(o, a.view_of(), b.view_of(), false)
+    dmp.cleanup_efficiency(o, mut z)
+    f.push(dmp.to_delta(z))
+    f.push("\u{1f}")
+    let ps = dmp.patch_make(o, a.view_of(), b.view_of())
+    f.push(dmp.patch_to_text(ps))
+    f.push("\u{1f}")
+    let r = dmp.patch_apply(o, ps, c.view_of())?
+    f.push(dmp.text_of(r.text.view_of()))
+    f.push("|")
+    for ok in r.results {
+        f.push(if ok { "T" } else { "F" })
+    }
+    f.push("\u{1f}")
+    if dmp.match_main(o, a.view_of(), p.view_of(), loc)? is .Some(at) {
+        f.push("$at")
+    } else {
+        f.push("-1")
+    }
+    f
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, dmp.PatternTooLong } {
+    provide { std.sys.Host } {
+        let all = std.sys.Fs.read_text("data/fuzz")?
+        let out: str = ""
+        let first = true
+        for rec in all.split("\u{1e}") {
+            if !first {
+                out.push("\u{1e}")
+            }
+            first = false
+            out.push(one(rec)?)
+        }
+        std.sys.write_text("out/fz.blood", out)?
+    }
+}

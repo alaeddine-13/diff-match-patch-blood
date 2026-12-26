@@ -1,0 +1,884 @@
+// Port of google/diff-match-patch (Apache-2.0) to Blood.
+// Text is a sequence of Unicode code points, as in the Python 3 original.
+namespace dmp
+
+@derive(Copy, Eq)
+pub enum Op {
+    Delete
+    Insert
+    Equal
+}
+
+pub struct Diff {
+    pub op: Op
+    pub text: Vec<u32>
+}
+
+pub struct Options {
+    /// Seconds to map a diff before giving up (0 for infinity).
+    pub diff_timeout: f64 = 1.0
+    pub edit_cost: u64 = 4
+    pub match_threshold: f64 = 0.5
+    pub match_distance: u64 = 1000
+    pub patch_delete_threshold: f64 = 0.5
+    pub patch_margin: u64 = 4
+    pub match_max_bits: u64 = 32
+}
+
+pub fn chars(s: str) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        v.push(c.to_u64().to_u32())
+    }
+    v
+}
+
+pub fn text_of(cs: [u32]) -> str {
+    let s: str = ""
+    for c in cs {
+        std.text.push_scalar(mut s, c)
+    }
+    s
+}
+
+pub fn own(s: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s {
+        v.push(c)
+    }
+    v
+}
+
+fn cat(a: [u32], b: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    for c in a {
+        v.push(c)
+    }
+    for c in b {
+        v.push(c)
+    }
+    v
+}
+
+fn append(mut v: Vec<u32>, s: [u32]) {
+    for c in s {
+        v.push(c)
+    }
+}
+
+fn mk(op: Op, s: [u32]) -> Diff {
+    Diff { op, text: own(s) }
+}
+
+fn insert_at(mut ds: Vec<Diff>, i: u64, move d: Diff) {
+    ds.insert(i, move d) ?? ()
+}
+
+fn remove_at(mut ds: Vec<Diff>, i: u64) {
+    let _ = ds.try_remove(i)
+}
+
+pub fn index_of(hay: [u32], needle: [u32], from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n > hay.len() || from > hay.len() - n {
+        return .None
+    }
+    if n == 0 {
+        return .Some(from)
+    }
+    let first = needle[0]
+    let last = hay.len() - n
+    let i = from
+    while i <= last {
+        if hay[i] == first && hay[i..i + n].eq(needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Last start position `<= from` where `needle` occurs.
+pub fn last_index_of(hay: [u32], needle: [u32], from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n > hay.len() {
+        return .None
+    }
+    let i = std.num.min(from, hay.len() - n)
+    loop (at: u64 = i) {
+        if hay[at..at + n].eq(needle) {
+            break .Some(at)
+        }
+        if at == 0 {
+            break .None
+        }
+        continue(at - 1)
+    }
+}
+
+pub fn common_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+pub fn common_suffix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[a.len() - 1 - i] == b[b.len() - 1 - i] {
+        i += 1
+    }
+    i
+}
+
+/// Length of the longest suffix of `a` that is a prefix of `b`.
+pub fn common_overlap(a: [u32], b: [u32]) -> u64 {
+    if a.len() == 0 || b.len() == 0 {
+        return 0
+    }
+    let n = std.num.min(a.len(), b.len())
+    let x = a[a.len() - n..]
+    let y = b[0..n]
+    if x.eq(y) {
+        return n
+    }
+    let best: u64 = 0
+    let length: u64 = 1
+    while length <= n {
+        let .Some(found) = index_of(y, x[n - length..], 0) else { return best }
+        length += found
+        if found == 0 || x[n - length..].eq(y[0..length]) {
+            best = length
+            length += 1
+        }
+    }
+    best
+}
+
+fn deadline_for(o: Options) -> u64 {
+    if o.diff_timeout <= 0.0 {
+        std.u64.MAX
+    } else {
+        std.perf.now_ns() + (o.diff_timeout * 1000000000.0).to_u64()
+    }
+}
+
+pub fn diff_main(o: Options, a: [u32], b: [u32], checklines: bool) -> Vec<Diff> {
+    diff_until(o, a, b, checklines, deadline_for(o))
+}
+
+fn diff_until(o: Options, a: [u32], b: [u32], checklines: bool, deadline: u64) -> Vec<Diff> {
+    if a.eq(b) {
+        let same: Vec<Diff> = []
+        if a.len() > 0 {
+            same.push(mk(.Equal, a))
+        }
+        return same
+    }
+    let pre = common_prefix(a, b)
+    let a1 = a[pre..]
+    let b1 = b[pre..]
+    let suf = common_suffix(a1, b1)
+    let ds = compute(o, a1[0..a1.len() - suf], b1[0..b1.len() - suf], checklines, deadline)
+    if pre > 0 {
+        insert_at(mut ds, 0, mk(.Equal, a[0..pre]))
+    }
+    if suf > 0 {
+        ds.push(mk(.Equal, a[a.len() - suf..]))
+    }
+    cleanup_merge(mut ds)
+    ds
+}
+
+fn compute(o: Options, a: [u32], b: [u32], checklines: bool, deadline: u64) -> Vec<Diff> {
+    let out: Vec<Diff> = []
+    if a.len() == 0 {
+        out.push(mk(.Insert, b))
+        return out
+    }
+    if b.len() == 0 {
+        out.push(mk(.Delete, a))
+        return out
+    }
+    let a_longer = a.len() > b.len()
+    let found = if a_longer { index_of(a, b, 0) } else { index_of(b, a, 0) }
+    if found is .Some(i) {
+        let op: Op = if a_longer { .Delete } else { .Insert }
+        if a_longer {
+            out.push(mk(op, a[0..i]))
+            out.push(mk(.Equal, b))
+            out.push(mk(op, a[i + b.len()..]))
+        } else {
+            out.push(mk(op, b[0..i]))
+            out.push(mk(.Equal, a))
+            out.push(mk(op, b[i + a.len()..]))
+        }
+        return out
+    }
+    if std.num.min(a.len(), b.len()) == 1 {
+        out.push(mk(.Delete, a))
+        out.push(mk(.Insert, b))
+        return out
+    }
+    if half_match(o, a, b) is .Some(h) {
+        let left = diff_until(o, a[0..h.i], b[0..h.j], checklines, deadline)
+        let right = diff_until(o, a[h.i + h.len..], b[h.j + h.len..], checklines, deadline)
+        left.push(mk(.Equal, a[h.i..h.i + h.len]))
+        left.append_move(move right)
+        return left
+    }
+    if checklines && a.len() > 100 && b.len() > 100 {
+        return line_mode(o, a, b, deadline)
+    }
+    bisect(o, a, b, deadline)
+}
+
+/// The common middle: `a[i..i+len] == b[j..j+len]`.
+@derive(Copy)
+struct Half {
+    i: u64
+    j: u64
+    len: u64
+}
+
+fn half_match_at(long: [u32], short: [u32], i: u64) -> Option<Half> {
+    let seed = long[i..i + long.len() / 4]
+    let best = Half { i: 0, j: 0, len: 0 }
+    let at = index_of(short, seed, 0)
+    while at is .Some(j) {
+        let p = common_prefix(long[i..], short[j..])
+        let s = common_suffix(long[0..i], short[0..j])
+        if best.len < s + p {
+            best = Half { i: i - s, j: j - s, len: s + p }
+        }
+        at = index_of(short, seed, j + 1)
+    }
+    if best.len * 2 >= long.len() { .Some(best) } else { .None }
+}
+
+fn half_match(o: Options, a: [u32], b: [u32]) -> Option<Half> {
+    if o.diff_timeout <= 0.0 {
+        return .None
+    }
+    let a_longer = a.len() > b.len()
+    let long = if a_longer { a } else { b }
+    let short = if a_longer { b } else { a }
+    if long.len() < 4 || short.len() * 2 < long.len() {
+        return .None
+    }
+    let h1 = half_match_at(long, short, (long.len() + 3) / 4)
+    let h2 = half_match_at(long, short, (long.len() + 1) / 2)
+    let h: Half = match (h1, h2) {
+        (.None, .None) => return .None,
+        (.Some(x), .None) => x,
+        (.None, .Some(y)) => y,
+        (.Some(x), .Some(y)) => if x.len > y.len { x } else { y },
+    }
+    if a_longer {
+        .Some(h)
+    } else {
+        .Some(Half { i: h.j, j: h.i, len: h.len })
+    }
+}
+
+/// Myers' middle snake, then recurse on both halves.
+fn bisect(o: Options, a: [u32], b: [u32], deadline: u64) -> Vec<Diff> {
+    let n: i64 = a.len().to_i64()
+    let m: i64 = b.len().to_i64()
+    let max_d: i64 = (n + m + 1) / 2
+    let off = max_d
+    let vlen = 2 * max_d
+    let v1: Vec<i64> = Vec.filled(vlen.to_u64(), -1)
+    let v2: Vec<i64> = Vec.filled(vlen.to_u64(), -1)
+    v1[(off + 1).to_u64()] = 0
+    v2[(off + 1).to_u64()] = 0
+    let delta = n - m
+    let front = delta % 2 != 0
+    let k1start: i64 = 0
+    let k1end: i64 = 0
+    let k2start: i64 = 0
+    let k2end: i64 = 0
+    let d: i64 = 0
+    while d < max_d {
+        if deadline != std.u64.MAX && std.perf.now_ns() > deadline {
+            break
+        }
+        let k1 = -d + k1start
+        while k1 <= d - k1end {
+            let ko = off + k1
+            let x: i64 = if k1 == -d || (k1 != d && v1[(ko - 1).to_u64()] < v1[(ko + 1).to_u64()]) {
+                v1[(ko + 1).to_u64()]
+            } else {
+                v1[(ko - 1).to_u64()] + 1
+            }
+            let y = x - k1
+            while x < n && y < m && a[x.to_u64()] == b[y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            v1[ko.to_u64()] = x
+            if x > n {
+                k1end += 2
+            } else if y > m {
+                k1start += 2
+            } else if front {
+                let k2o = off + delta - k1
+                if k2o >= 0 && k2o < vlen && v2[k2o.to_u64()] != -1 {
+                    if x >= n - v2[k2o.to_u64()] {
+                        return split(o, a, b, x.to_u64(), y.to_u64(), deadline)
+                    }
+                }
+            }
+            k1 += 2
+        }
+        let k2 = -d + k2start
+        while k2 <= d - k2end {
+            let ko = off + k2
+            let x: i64 = if k2 == -d || (k2 != d && v2[(ko - 1).to_u64()] < v2[(ko + 1).to_u64()]) {
+                v2[(ko + 1).to_u64()]
+            } else {
+                v2[(ko - 1).to_u64()] + 1
+            }
+            let y = x - k2
+            while x < n && y < m && a[(n - x - 1).to_u64()] == b[(m - y - 1).to_u64()] {
+                x += 1
+                y += 1
+            }
+            v2[ko.to_u64()] = x
+            if x > n {
+                k2end += 2
+            } else if y > m {
+                k2start += 2
+            } else if !front {
+                let k1o = off + delta - k2
+                if k1o >= 0 && k1o < vlen && v1[k1o.to_u64()] != -1 {
+                    let x1 = v1[k1o.to_u64()]
+                    let y1 = off + x1 - k1o
+                    if x1 >= n - x {
+                        return split(o, a, b, x1.to_u64(), y1.to_u64(), deadline)
+                    }
+                }
+            }
+            k2 += 2
+        }
+        d += 1
+    }
+    let out: Vec<Diff> = []
+    out.push(mk(.Delete, a))
+    out.push(mk(.Insert, b))
+    out
+}
+
+fn split(o: Options, a: [u32], b: [u32], x: u64, y: u64, deadline: u64) -> Vec<Diff> {
+    let head = diff_until(o, a[0..x], b[0..y], false, deadline)
+    let tail = diff_until(o, a[x..], b[y..], false, deadline)
+    head.append_move(move tail)
+    head
+}
+
+struct Lines {
+    list: Vec<Vec<u32>>
+    index: Map<Vec<u32>, u32>
+}
+
+fn encode_lines(mut l: Lines, text: [u32], max_lines: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let start: u64 = 0
+    while start < text.len() {
+        let end = start
+        while end < text.len() && text[end] != '\n' {
+            end += 1
+        }
+        let stop = std.num.min(end + 1, text.len())
+        let line = own(text[start..stop])
+        if l.index.lookup(line) is .Some(id) {
+            out.push(id)
+        } else {
+            if l.list.len() == max_lines {
+                line = own(text[start..])
+                stop = text.len()
+            }
+            let id = l.list.len().to_u32()
+            l.list.push(line.clone())
+            l.index.insert(move line, id)
+            out.push(id)
+        }
+        start = stop
+    }
+    out
+}
+
+fn line_mode(o: Options, a: [u32], b: [u32], deadline: u64) -> Vec<Diff> {
+    let l = Lines { list: [], index: Map.new() }
+    l.list.push([])
+    let ca = encode_lines(mut l, a, 666666)
+    let cb = encode_lines(mut l, b, 1114111)
+    let ds = diff_until(o, ca.view_of(), cb.view_of(), false, deadline)
+    for d in mut ds {
+        let t: Vec<u32> = []
+        for c in d.text {
+            append(mut t, l.list[c.to_u64()].view_of())
+        }
+        d.text = move t
+    }
+    cleanup_semantic(mut ds)
+
+    // Rediff replacement blocks character by character.
+    ds.push(Diff { op: .Equal, text: [] })
+    let out: Vec<Diff> = []
+    let del: Vec<u32> = []
+    let ins: Vec<u32> = []
+    let n_del: u64 = 0
+    let n_ins: u64 = 0
+    for d in ds {
+        match d.op {
+            .Insert => {
+                n_ins += 1
+                append(mut ins, d.text.view_of())
+                out.push(mk(d.op, d.text.view_of()))
+            }
+            .Delete => {
+                n_del += 1
+                append(mut del, d.text.view_of())
+                out.push(mk(d.op, d.text.view_of()))
+            }
+            .Equal => {
+                if n_del >= 1 && n_ins >= 1 {
+                    out.truncate(out.len() - n_del - n_ins)
+                    let sub = diff_until(o, del.view_of(), ins.view_of(), false, deadline)
+                    out.append_move(move sub)
+                }
+                n_del = 0
+                n_ins = 0
+                del.clear()
+                ins.clear()
+                out.push(mk(d.op, d.text.view_of()))
+            }
+        }
+    }
+    let _ = out.try_pop()
+    out
+}
+
+pub fn cleanup_semantic(mut ds: Vec<Diff>) {
+    let changes = false
+    let eqs: Vec<u64> = []
+    let has_last = false
+    let last: Vec<u32> = []
+    let pointer: u64 = 0
+    let ins1: u64 = 0
+    let del1: u64 = 0
+    let ins2: u64 = 0
+    let del2: u64 = 0
+    while pointer < ds.len() {
+        if ds[pointer].op == .Equal {
+            eqs.push(pointer)
+            ins1 = ins2
+            del1 = del2
+            ins2 = 0
+            del2 = 0
+            last = own(ds[pointer].text.view_of())
+            has_last = true
+        } else {
+            if ds[pointer].op == .Insert {
+                ins2 += ds[pointer].text.len()
+            } else {
+                del2 += ds[pointer].text.len()
+            }
+            if has_last && last.len() > 0 && last.len() <= std.num.max(ins1, del1) && last.len() <= std.num.max(ins2, del2) {
+                let at = eqs[eqs.len() - 1]
+                insert_at(mut ds, at, mk(.Delete, last.view_of()))
+                ds[at + 1].op = .Insert
+                let _ = eqs.try_pop()
+                let _ = eqs.try_pop()
+                ins1 = 0
+                del1 = 0
+                ins2 = 0
+                del2 = 0
+                has_last = false
+                changes = true
+                pointer = if eqs.len() > 0 { eqs[eqs.len() - 1] + 1 } else { 0 }
+                continue
+            }
+        }
+        pointer += 1
+    }
+    if changes {
+        cleanup_merge(mut ds)
+    }
+    cleanup_semantic_lossless(mut ds)
+
+    // Extract overlaps between deletions and insertions.
+    let p: u64 = 1
+    while p < ds.len() {
+        if ds[p - 1].op == .Delete && ds[p].op == .Insert {
+            let del = own(ds[p - 1].text.view_of())
+            let ins = own(ds[p].text.view_of())
+            let o1 = common_overlap(del.view_of(), ins.view_of())
+            let o2 = common_overlap(ins.view_of(), del.view_of())
+            if o1 >= o2 {
+                if o1 > 0 && (o1 * 2 >= del.len() || o1 * 2 >= ins.len()) {
+                    insert_at(mut ds, p, mk(.Equal, ins.view_of()[0..o1]))
+                    ds[p - 1].text = own(del.view_of()[0..del.len() - o1])
+                    ds[p + 1].text = own(ins.view_of()[o1..])
+                    p += 1
+                }
+            } else {
+                if o2 * 2 >= del.len() || o2 * 2 >= ins.len() {
+                    insert_at(mut ds, p, mk(.Equal, del.view_of()[0..o2]))
+                    ds[p - 1] = mk(.Insert, ins.view_of()[0..ins.len() - o2])
+                    ds[p + 1] = mk(.Delete, del.view_of()[o2..])
+                    p += 1
+                }
+            }
+            p += 1
+        }
+        p += 1
+    }
+}
+
+fn is_break(c: u32) -> bool {
+    c == '\r' || c == '\n'
+}
+
+fn blank_end(s: [u32]) -> bool {
+    let n = s.len()
+    if n < 2 || s[n - 1] != '\n' {
+        return false
+    }
+    s[n - 2] == '\n' || (n >= 3 && s[n - 2] == '\r' && s[n - 3] == '\n')
+}
+
+fn blank_start(s: [u32]) -> bool {
+    let i: u64 = 0
+    for _ in 0..2 {
+        if i < s.len() && s[i] == '\r' {
+            i += 1
+        }
+        if i >= s.len() || s[i] != '\n' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// 6 (best boundary) down to 0.
+fn boundary_score(one: [u32], two: [u32]) -> u64 {
+    if one.len() == 0 || two.len() == 0 {
+        return 6
+    }
+    let c1 = one[one.len() - 1]
+    let c2 = two[0]
+    let non1 = !is_alnum(c1)
+    let non2 = !is_alnum(c2)
+    let ws1 = non1 && is_space(c1)
+    let ws2 = non2 && is_space(c2)
+    let br1 = ws1 && is_break(c1)
+    let br2 = ws2 && is_break(c2)
+    if (br1 && blank_end(one)) || (br2 && blank_start(two)) {
+        5
+    } else if br1 || br2 {
+        4
+    } else if non1 && !ws1 && ws2 {
+        3
+    } else if ws1 || ws2 {
+        2
+    } else if non1 || non2 {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_alnum(c: u32) -> bool {
+    if c < 128 {
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    } else {
+        std.text.is_alphanumeric(std.text.Char(c))
+    }
+}
+
+fn is_space(c: u32) -> bool {
+    if c < 128 {
+        c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31)
+    } else {
+        std.text.is_whitespace(std.text.Char(c))
+    }
+}
+
+pub fn cleanup_semantic_lossless(mut ds: Vec<Diff>) {
+    let p: u64 = 1
+    while p + 1 < ds.len() {
+        if ds[p - 1].op == .Equal && ds[p + 1].op == .Equal {
+            // Work on one buffer: eq1 | edit | eq2 become a sliding window.
+            let l1 = ds[p - 1].text.len()
+            let n = ds[p].text.len()
+            let all = cat(ds[p - 1].text.view_of(), ds[p].text.view_of())
+            append(mut all, ds[p + 1].text.view_of())
+            let s = all.view_of()
+            let start = l1 - common_suffix(s[0..l1], s[l1..l1 + n])
+            let best = start
+            let score = boundary_score(s[0..start], s[start..start + n]) + boundary_score(s[start..start + n], s[start + n..])
+            let at = start
+            while n > 0 && at + n < s.len() && s[at] == s[at + n] {
+                at += 1
+                let next = boundary_score(s[0..at], s[at..at + n]) + boundary_score(s[at..at + n], s[at + n..])
+                if next >= score {
+                    score = next
+                    best = at
+                }
+            }
+            if best != l1 {
+                let eq1 = own(s[0..best])
+                let edit = own(s[best..best + n])
+                let eq2 = own(s[best + n..])
+                ds[p].text = move edit
+                if eq2.len() > 0 {
+                    ds[p + 1].text = move eq2
+                } else {
+                    remove_at(mut ds, p + 1)
+                }
+                if eq1.len() > 0 {
+                    ds[p - 1].text = move eq1
+                } else {
+                    remove_at(mut ds, p - 1)
+                    p -= 1
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+pub fn cleanup_efficiency(o: Options, mut ds: Vec<Diff>) {
+    let changes = false
+    let eqs: Vec<u64> = []
+    let has_last = false
+    let last: Vec<u32> = []
+    let pointer: u64 = 0
+    let pre_ins = false
+    let pre_del = false
+    let post_ins = false
+    let post_del = false
+    while pointer < ds.len() {
+        if ds[pointer].op == .Equal {
+            if ds[pointer].text.len() < o.edit_cost && (post_ins || post_del) {
+                eqs.push(pointer)
+                pre_ins = post_ins
+                pre_del = post_del
+                last = own(ds[pointer].text.view_of())
+                has_last = true
+            } else {
+                eqs.clear()
+                has_last = false
+            }
+            post_ins = false
+            post_del = false
+        } else {
+            if ds[pointer].op == .Delete {
+                post_del = true
+            } else {
+                post_ins = true
+            }
+            let count: u64 = 0
+            if pre_ins { count += 1 }
+            if pre_del { count += 1 }
+            if post_ins { count += 1 }
+            if post_del { count += 1 }
+            if has_last && last.len() > 0 && (count == 4 || (last.len() * 2 < o.edit_cost && count == 3)) {
+                let at = eqs[eqs.len() - 1]
+                insert_at(mut ds, at, mk(.Delete, last.view_of()))
+                ds[at + 1].op = .Insert
+                let _ = eqs.try_pop()
+                has_last = false
+                changes = true
+                if pre_ins && pre_del {
+                    post_ins = true
+                    post_del = true
+                    eqs.clear()
+                } else {
+                    let _ = eqs.try_pop()
+                    post_ins = false
+                    post_del = false
+                    pointer = if eqs.len() > 0 { eqs[eqs.len() - 1] + 1 } else { 0 }
+                    continue
+                }
+            }
+        }
+        pointer += 1
+    }
+    if changes {
+        cleanup_merge(mut ds)
+    }
+}
+
+/// Reorder and merge like edit sections; merge equalities.
+pub fn cleanup_merge(mut ds: Vec<Diff>) {
+    ds.push(Diff { op: .Equal, text: [] })
+    let out: Vec<Diff> = Vec.with_capacity(ds.len())
+    let del: Vec<u32> = []
+    let ins: Vec<u32> = []
+    let n_del: u64 = 0
+    let n_ins: u64 = 0
+    for d in mut ds {
+        match d.op {
+            .Insert => {
+                n_ins += 1
+                append(mut ins, d.text.view_of())
+            }
+            .Delete => {
+                n_del += 1
+                append(mut del, d.text.view_of())
+            }
+            .Equal => {
+                let eq = std.mem.take(mut d.text)
+                if n_del + n_ins > 1 && n_del != 0 && n_ins != 0 {
+                    let pre = common_prefix(ins.view_of(), del.view_of())
+                    if pre != 0 {
+                        if out.len() > 0 {
+                            append(mut out[out.len() - 1].text, ins.view_of()[0..pre])
+                        } else {
+                            out.push(mk(.Equal, ins.view_of()[0..pre]))
+                        }
+                        ins.drop_front(pre)
+                        del.drop_front(pre)
+                    }
+                    let suf = common_suffix(ins.view_of(), del.view_of())
+                    if suf != 0 {
+                        eq = cat(ins.view_of()[ins.len() - suf..], eq.view_of())
+                        ins.truncate(ins.len() - suf)
+                        del.truncate(del.len() - suf)
+                    }
+                }
+                let had_edits = n_del + n_ins > 0
+                // A lone edit is kept even when empty, as in the original.
+                if del.len() > 0 || (n_del == 1 && n_ins == 0) {
+                    out.push(mk(.Delete, del.view_of()))
+                }
+                if ins.len() > 0 || (n_ins == 1 && n_del == 0) {
+                    out.push(mk(.Insert, ins.view_of()))
+                }
+                if !had_edits && out.len() > 0 && out[out.len() - 1].op == .Equal {
+                    append(mut out[out.len() - 1].text, eq.view_of())
+                } else {
+                    out.push(Diff { op: .Equal, text: move eq })
+                }
+                n_del = 0
+                n_ins = 0
+                del.clear()
+                ins.clear()
+            }
+        }
+    }
+    if out.len() > 0 && out[out.len() - 1].text.len() == 0 {
+        let _ = out.try_pop()
+    }
+    ds = move out
+
+    // Second pass: shift single edits sideways to eliminate equalities.
+    let changes = false
+    let p: u64 = 1
+    while p + 1 < ds.len() {
+        if ds[p - 1].op == .Equal && ds[p + 1].op == .Equal {
+            let prev = own(ds[p - 1].text.view_of())
+            let edit = own(ds[p].text.view_of())
+            let next = own(ds[p + 1].text.view_of())
+            if edit.len() >= prev.len() && edit.view_of()[edit.len() - prev.len()..].eq(prev.view_of()) {
+                if prev.len() > 0 {
+                    ds[p].text = cat(prev.view_of(), edit.view_of()[0..edit.len() - prev.len()])
+                    ds[p + 1].text = cat(prev.view_of(), next.view_of())
+                }
+                remove_at(mut ds, p - 1)
+                changes = true
+            } else if edit.len() >= next.len() && edit.view_of()[0..next.len()].eq(next.view_of()) {
+                append(mut ds[p - 1].text, next.view_of())
+                ds[p].text = cat(edit.view_of()[next.len()..], next.view_of())
+                remove_at(mut ds, p + 1)
+                changes = true
+            }
+        }
+        p += 1
+    }
+    if changes {
+        cleanup_merge(mut ds)
+    }
+}
+
+/// Map a location in text1 to the matching location in text2.
+pub fn x_index(ds: Vec<Diff>, at: u64) -> u64 {
+    let c1: u64 = 0
+    let c2: u64 = 0
+    let l1: u64 = 0
+    let l2: u64 = 0
+    let deleted = false
+    for d in ds {
+        if d.op != .Insert {
+            c1 += d.text.len()
+        }
+        if d.op != .Delete {
+            c2 += d.text.len()
+        }
+        if c1 > at {
+            deleted = d.op == .Delete
+            break
+        }
+        l1 = c1
+        l2 = c2
+    }
+    if deleted { l2 } else { l2 + (at - l1) }
+}
+
+pub fn text1(ds: Vec<Diff>) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for d in ds {
+        if d.op != .Insert {
+            append(mut v, d.text.view_of())
+        }
+    }
+    v
+}
+
+pub fn text2(ds: Vec<Diff>) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for d in ds {
+        if d.op != .Delete {
+            append(mut v, d.text.view_of())
+        }
+    }
+    v
+}
+
+pub fn levenshtein(ds: Vec<Diff>) -> u64 {
+    let total: u64 = 0
+    let ins: u64 = 0
+    let del: u64 = 0
+    for d in ds {
+        match d.op {
+            .Insert => ins += d.text.len(),
+            .Delete => del += d.text.len(),
+            .Equal => {
+                total += std.num.max(ins, del)
+                ins = 0
+                del = 0
+            }
+        }
+    }
+    total + std.num.max(ins, del)
+}
+
+pub fn pretty_html(ds: Vec<Diff>) -> str {
+    let s: str = ""
+    for d in ds {
+        let t = text_of(d.text.view_of()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "&para;<br>")
+        match d.op {
+            .Insert => s.push("<ins style=\"background:#e6ffe6;\">$t</ins>"),
+            .Delete => s.push("<del style=\"background:#ffe6e6;\">$t</del>"),
+            .Equal => s.push("<span>$t</span>"),
+        }
+    }
+    s
+}

@@ -1,0 +1,271 @@
+// Vectors ported from javascript/tests/diff_match_patch_test.js.
+// A diff list is written as `=equal|-delete|+insert`.
+namespace dmp
+
+priv fn p(spec: str) -> Vec<Diff> {
+    let out: Vec<Diff> = []
+    if spec.is_empty() {
+        return out
+    }
+    for part in spec.split("|") {
+        let sign = part.byte(0)
+        let op: Op = if sign == '=' { .Equal } else if sign == '-' { .Delete } else { .Insert }
+        let body = chars(part[1..])
+        out.push(Diff { op, text: move body })
+    }
+    out
+}
+
+priv fn r(ds: Vec<Diff>) -> str {
+    let s: str = ""
+    for i in 0..ds.len() {
+        if i > 0 {
+            s.push("|")
+        }
+        match ds[i].op {
+            .Equal => s.push("="),
+            .Delete => s.push("-"),
+            .Insert => s.push("+"),
+        }
+        s.push(text_of(ds[i].text.view_of()))
+    }
+    s
+}
+
+priv fn expect_eq(got: str, want: str) {
+    if !got.eq(want) {
+        let _ = dbg(got.clone())
+        let _ = dbg(want.clone())
+    }
+    assert got.eq(want)
+}
+
+priv fn merged(spec: str, want: str) {
+    let d = p(spec)
+    cleanup_merge(mut d)
+    expect_eq(r(d), want)
+}
+
+priv fn lossless(spec: str, want: str) {
+    let d = p(spec)
+    cleanup_semantic_lossless(mut d)
+    expect_eq(r(d), want)
+}
+
+priv fn semantic(spec: str, want: str) {
+    let d = p(spec)
+    cleanup_semantic(mut d)
+    expect_eq(r(d), want)
+}
+
+priv fn efficient(cost: u64, spec: str, want: str) {
+    let d = p(spec)
+    cleanup_efficiency(Options { edit_cost: cost }, mut d)
+    expect_eq(r(d), want)
+}
+
+priv fn main_is(timeout: f64, a: str, b: str, want: str) {
+    let x = chars(a)
+    let y = chars(b)
+    expect_eq(r(diff_main(Options { diff_timeout: timeout }, x.view_of(), y.view_of(), false)), want)
+}
+
+test "common prefix, suffix, overlap" {
+    let a = chars("1234abcdef")
+    let b = chars("1234xyz")
+    assert common_prefix(a.view_of(), b.view_of()) == 4
+    let c = chars("abcdef1234")
+    let d = chars("xyz1234")
+    assert common_suffix(c.view_of(), d.view_of()) == 4
+    let e = chars("123456xxx")
+    let f = chars("xxxabcd")
+    assert common_overlap(e.view_of(), f.view_of()) == 3
+    let g = chars("fi")
+    let h = chars("ﬁi")
+    assert common_overlap(g.view_of(), h.view_of()) == 0
+}
+
+test "cleanup merge" {
+    merged("", "")
+    merged("=a|-b|+c", "=a|-b|+c")
+    merged("=a|=b|=c", "=abc")
+    merged("-a|-b|-c", "-abc")
+    merged("+a|+b|+c", "+abc")
+    merged("-a|+b|-c|+d|=e|=f", "-ac|+bd|=ef")
+    merged("-a|+abc|-dc", "=a|-d|+b|=c")
+    merged("=x|-a|+abc|-dc|=y", "=xa|-d|+b|=cy")
+    merged("=a|+ba|=c", "+ab|=ac")
+    merged("=c|+ab|=a", "=ca|+ba")
+    merged("=a|-b|=c|-ac|=x", "-abc|=acx")
+    merged("=x|-ca|=c|-b|=a", "=xca|-cba")
+    merged("-b|+ab|=c", "+a|=bc")
+    merged("=|+a|=b", "+a|=b")
+}
+
+test "cleanup semantic lossless" {
+    lossless("=AAA\r\n\r\nBBB|+\r\nDDD\r\n\r\nBBB|=\r\nEEE", "=AAA\r\n\r\n|+BBB\r\nDDD\r\n\r\n|=BBB\r\nEEE")
+    lossless("=AAA\r\nBBB|+ DDD\r\nBBB|= EEE", "=AAA\r\n|+BBB DDD\r\n|=BBB EEE")
+    lossless("=The c|+ow and the c|=at.", "=The |+cow and the |=cat.")
+    lossless("=The-c|+ow-and-the-c|=at.", "=The-|+cow-and-the-|=cat.")
+    lossless("=a|-a|=ax", "-a|=aax")
+    lossless("=xa|-a|=a", "=xaa|-a")
+    lossless("=The xxx. The |+zzz. The |=yyy.", "=The xxx.|+ The zzz.|= The yyy.")
+}
+
+test "cleanup semantic" {
+    semantic("", "")
+    semantic("-ab|+cd|=12|-e", "-ab|+cd|=12|-e")
+    semantic("-abc|+ABC|=1234|-wxyz", "-abc|+ABC|=1234|-wxyz")
+    semantic("-a|=b|-c", "-abc|+b")
+    semantic("-ab|=cd|-e|=f|+g", "-abcdef|+cdfg")
+    semantic("+1|=A|-B|+2|=_|+1|=A|-B|+2", "-AB_AB|+1A2_1A2")
+    semantic("=The c|-ow and the c|=at.", "=The |-cow and the |=cat.")
+    semantic("-abcxx|+xxdef", "-abcxx|+xxdef")
+    semantic("-abcxxx|+xxxdef", "-abc|=xxx|+def")
+    semantic("-xxxabc|+defxxx", "+def|=xxx|-abc")
+    semantic("-abcd1212|+1212efghi|=----|-A3|+3BC", "-abcd|=1212|+efghi|=----|-A|=3|+BC")
+}
+
+test "cleanup efficiency" {
+    efficient(4, "-ab|+12|=wxyz|-cd|+34", "-ab|+12|=wxyz|-cd|+34")
+    efficient(4, "-ab|+12|=xyz|-cd|+34", "-abxyzcd|+12xyz34")
+    efficient(4, "+12|=x|-cd|+34", "-xcd|+12x34")
+    efficient(4, "-ab|+12|=xy|+34|=z|-cd|+56", "-abxyzcd|+12xy34z56")
+    efficient(5, "-ab|+12|=wxyz|-cd|+34", "-abwxyzcd|+12wxyz34")
+}
+
+test "html, texts, x_index, levenshtein" {
+    expect_eq(pretty_html(p("=a\n|-<B>b</B>|+c&d")), "<span>a&para;<br></span><del style=\"background:#ffe6e6;\">&lt;B&gt;b&lt;/B&gt;</del><ins style=\"background:#e6ffe6;\">c&amp;d</ins>")
+    let d = p("=jump|-s|+ed|= over |-the|+a|= lazy")
+    expect_eq(text_of(text1(d).view_of()), "jumps over the lazy")
+    expect_eq(text_of(text2(d).view_of()), "jumped over a lazy")
+    assert x_index(p("-a|+1234|=xyz"), 2) == 5
+    assert x_index(p("=a|-1234|=xyz"), 3) == 1
+    assert levenshtein(p("-abc|+1234|=xyz")) == 4
+    assert levenshtein(p("=xyz|-abc|+1234")) == 4
+    assert levenshtein(p("-abc|=xyz|+1234")) == 7
+}
+
+test "delta round trip and errors" {
+    let d = p("=jump|-s|+ed|= over |-the|+a|= lazy|+old dog")
+    let a = text1(d)
+    let delta = to_delta(d)
+    expect_eq(delta, "=4\t-1\t+ed\t=6\t-3\t+a\t=5\t+old dog")
+    expect_eq(r(from_delta(a.view_of(), delta)?), r(d))
+    let longer = chars("jumps over the lazyx")
+    assert (try from_delta(longer.view_of(), delta)).is_err()
+    assert (try from_delta(a.view_of()[1..], delta)).is_err()
+    assert (try from_delta([], "+%c3%xy")).is_err()
+    let u: Vec<Diff> = []
+    for (op, text) in [(Op.Equal, "\u{680} \0 \t %"), (Op.Delete, "\u{681} \u{1} \n ^"), (Op.Insert, "\u{682} \u{2} \\ |")] {
+        u.push(Diff { op, text: chars(text) })
+    }
+    expect_eq(to_delta(u), "=7\t-7\t+%DA%82 %02 %5C %7C")
+    let safe = "+A-Z a-z 0-9 - _ . ! ~ * ' ( ) ; / ? : @ & = + $ , # "
+    expect_eq(to_delta(p(safe)), safe)
+}
+
+test "diff main" {
+    main_is(1.0, "", "", "")
+    main_is(1.0, "abc", "abc", "=abc")
+    main_is(1.0, "abc", "ab123c", "=ab|+123|=c")
+    main_is(1.0, "a123bc", "abc", "=a|-123|=bc")
+    main_is(1.0, "abc", "a123b456c", "=a|+123|=b|+456|=c")
+    main_is(1.0, "a123b456c", "abc", "=a|-123|=b|-456|=c")
+    main_is(0.0, "a", "b", "-a|+b")
+    main_is(0.0, "Apples are a fruit.", "Bananas are also fruit.", "-Apple|+Banana|=s are a|+lso|= fruit.")
+    main_is(0.0, "ax\t", "\u{680}x\0", "-a|+\u{680}|=x|-\t|+\0")
+    main_is(0.0, "1ayb2", "abxab", "-1|=a|-y|=b|-2|+xab")
+    main_is(0.0, "abcy", "xaxcxabc", "+xaxcx|=abc|-y")
+    main_is(0.0, "ABCDa=bcd=efghijklmnopqrsEFGHIJKLMNOefg", "a-bcd-efghijklmnopqrs", "-ABCD|=a|-=|+-|=bcd|-=|+-|=efghijklmnopqrs|-EFGHIJKLMNOefg")
+    main_is(0.0, "a [[Pennsylvania]] and [[New", " and [[Pennsylvania]]", "+ |=a|+nd|= [[Pennsylvania]]|- and [[New")
+}
+
+priv fn bitap_is(threshold: f64, dist: u64, text: str, pattern: str, at: u64, want: Option<u64>) {
+    let t = chars(text)
+    let q = chars(pattern)
+    let o = Options { match_threshold: threshold, match_distance: dist }
+    let got = match_main(o, t.view_of(), q.view_of(), at) catch {
+        PatternTooLong { .. } => .None,
+    }
+    assert got.unwrap_or(999999) == want.unwrap_or(999999)
+}
+
+test "match" {
+    let az = "abcdefghijklmnopqrstuvwxyz"
+    bitap_is(0.5, 100, "abcdefghijk", "fgh", 5, .Some(5))
+    bitap_is(0.5, 100, "abcdefghijk", "fgh", 0, .Some(5))
+    bitap_is(0.5, 100, "abcdefghijk", "efxhi", 0, .Some(4))
+    bitap_is(0.5, 100, "abcdefghijk", "cdefxyhijk", 5, .Some(2))
+    bitap_is(0.5, 100, "abcdefghijk", "bxy", 1, .None)
+    bitap_is(0.5, 100, "123456789xx0", "3456789x0", 2, .Some(2))
+    bitap_is(0.4, 100, "abcdefghijk", "efxyhi", 1, .Some(4))
+    bitap_is(0.3, 100, "abcdefghijk", "efxyhi", 1, .None)
+    bitap_is(0.0, 100, "abcdefghijk", "bcdef", 1, .Some(1))
+    bitap_is(0.5, 100, "abcdexyzabcde", "abccde", 3, .Some(0))
+    bitap_is(0.5, 100, "abcdexyzabcde", "abccde", 5, .Some(8))
+    bitap_is(0.5, 10, az, "abcdefg", 24, .None)
+    bitap_is(0.5, 10, az, "abcdxxefg", 1, .Some(0))
+    bitap_is(0.5, 1000, az, "abcdefg", 24, .Some(0))
+    bitap_is(0.5, 1000, "abcdef", "abcdef", 1000, .Some(0))
+    bitap_is(0.5, 1000, "", "abcdef", 1, .None)
+    bitap_is(0.5, 1000, "abcdef", "", 3, .Some(3))
+    bitap_is(0.5, 1000, "abcdef", "defy", 4, .Some(3))
+    bitap_is(0.5, 1000, "I am the very model of a modern major general.", " that berry ", 5, .Some(4))
+}
+
+priv fn make(a: str, b: str) -> Vec<Patch> {
+    let x = chars(a)
+    let y = chars(b)
+    patch_make(Options {}, x.view_of(), y.view_of())
+}
+
+test "patch text and make" {
+    let strp = "@@ -21,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n %0Alaz\n"
+    expect_eq(patch_to_text(patch_from_text(strp)?), strp)
+    for s in ["@@ -1 +1 @@\n-a\n+b\n", "@@ -1,3 +0,0 @@\n-abc\n", "@@ -0,0 +1,3 @@\n+abc\n"] {
+        expect_eq(patch_to_text(patch_from_text(s)?), s)
+    }
+    assert (try patch_from_text("Bad\nPatch\n")).is_err()
+    let t1 = "The quick brown fox jumps over the lazy dog."
+    let t2 = "That quick brown fox jumped over a lazy dog."
+    expect_eq(patch_to_text(make(t2, t1)), "@@ -1,8 +1,7 @@\n Th\n-at\n+e\n  qui\n@@ -21,17 +21,18 @@\n jump\n-ed\n+s\n  over \n-a\n+the\n  laz\n")
+    expect_eq(patch_to_text(make(t1, t2)), "@@ -1,11 +1,12 @@\n Th\n-e\n+at\n  quick b\n@@ -22,18 +22,17 @@\n jump\n-s\n+ed\n  over \n-the\n+a\n  laz\n")
+    expect_eq(patch_to_text(make("`1234567890-=[]\\;',./", "~!@#$%^&*()_+{}|:\"<>?")), "@@ -1,21 +1,21 @@\n-%601234567890-=%5B%5D%5C;',./\n+~!@#$%25%5E&*()_+%7B%7D%7C:%22%3C%3E?\n")
+}
+
+priv fn applies(o: Options, a: str, b: str, onto: str, want: str, flags: str) {
+    let x = chars(a)
+    let y = chars(b)
+    let patches = patch_make(o, x.view_of(), y.view_of())
+    let before = patch_to_text(patches)
+    let z = chars(onto)
+    let got = patch_apply(o, patches, z.view_of()) catch {
+        PatternTooLong { .. } => Applied { text: [], results: [] },
+    }
+    expect_eq(text_of(got.text.view_of()), want)
+    let seen: str = ""
+    for ok in got.results {
+        seen.push(if ok { "T" } else { "F" })
+    }
+    expect_eq(seen, flags)
+    // Applying must not mutate the caller's patches.
+    expect_eq(patch_to_text(patches), before)
+}
+
+test "patch apply" {
+    let o = Options {}
+    let a = "The quick brown fox jumps over the lazy dog."
+    let b = "That quick brown fox jumped over a lazy dog."
+    applies(o, "", "", "Hello world.", "Hello world.", "")
+    applies(o, a, b, a, b, "TT")
+    applies(o, a, b, "The quick red rabbit jumps over the tired tiger.", "That quick red rabbit jumped over a tired tiger.", "TT")
+    applies(o, a, b, "I am the very model of a modern major general.", "I am the very model of a modern major general.", "FF")
+    applies(o, "x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy", "x123456789012345678901234567890-----++++++++++-----123456789012345678901234567890y", "xabcy", "TT")
+    applies(o, "x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy", "x12345678901234567890---------------++++++++++---------------12345678901234567890y", "xabc12345678901234567890---------------++++++++++---------------12345678901234567890y", "FT")
+    applies(Options { patch_delete_threshold: 0.6 }, "x1234567890123456789012345678901234567890123456789012345678901234567890y", "xabcy", "x12345678901234567890---------------++++++++++---------------12345678901234567890y", "xabcy", "TT")
+    applies(Options { match_distance: 0 }, "abcdefghijklmnopqrstuvwxyz--------------------1234567890", "abcXXXXXXXXXXdefghijklmnopqrstuvwxyz--------------------1234567YYYYYYYYYY890", "ABCDEFGHIJKLMNOPQRSTUVWXYZ--------------------1234567890", "ABCDEFGHIJKLMNOPQRSTUVWXYZ--------------------1234567YYYYYYYYYY890", "FT")
+    applies(o, "", "test", "", "test", "T")
+    applies(o, "XY", "XtestY", "XY", "XtestY", "T")
+    applies(o, "y", "y123", "x", "x123", "T")
+}
